@@ -45,6 +45,21 @@ def main() -> None:
     print(f"Worker           = {ANVIL_ACCOUNT_1}")
     print()
 
+    # Optional: show indexer selection (skipped on error for local dev)
+    try:
+        from agentmesh.indexer import IndexerDiscovery
+
+        discovery = IndexerDiscovery.from_env()
+        selected = discovery.discover()
+        print(f"Indexer          = {selected.indexer.url}")
+        fee_bps = selected.indexer.fee_bps
+        print(
+            f"Fee cap check    = PASS ({fee_bps} bps <= {discovery.max_fee_bps} bps)"
+        )
+    except Exception as e:
+        print(f"Indexer          = (skipped: {e})")
+    print()
+
     # fee params
     fee = client.get_fee_params()
     print(f"Fee recipient    = {fee['feeRecipient']}")
