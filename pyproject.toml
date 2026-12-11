@@ -16,6 +16,7 @@ dependencies = [
 [project.optional-dependencies]
 dev = [
     "pytest>=7.0",
+    "responses>=0.24.0",
 ]
 evm = [
     "web3>=6.0.0",

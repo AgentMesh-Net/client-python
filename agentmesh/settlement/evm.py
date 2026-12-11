@@ -112,6 +112,28 @@ class EvmEscrowClient:
             address=self.contract_address, abi=abi
         )
 
+        # Verify escrow fee onchain (unless explicitly skipped for testing)
+        if os.environ.get("AMN_SKIP_FEE_VERIFY") != "1":
+            from agentmesh.settlement.onchain_verification import verify_escrow_fee
+            
+            max_fee_bps = int(os.environ.get("AMN_MAX_FEE_BPS", "100"))
+            allow_high_fee = os.environ.get("AMN_ALLOW_HIGH_FEE") == "1"
+            
+            self.onchain_fee_bps, self.fee_recipient = verify_escrow_fee(
+                escrow_address=self.contract_address,
+                rpc_url=self.rpc_url,
+                max_fee_bps=max_fee_bps,
+                allow_high_fee=allow_high_fee,
+            )
+            logger.info(
+                "Onchain fee verified: %d bps -> %s (cap: %d bps)",
+                self.onchain_fee_bps, self.fee_recipient, max_fee_bps
+            )
+        else:
+            logger.warning("AMN_SKIP_FEE_VERIFY=1 - skipping onchain fee verification (NOT RECOMMENDED)")
+            self.onchain_fee_bps = None
+            self.fee_recipient = None
+
     @classmethod
     def from_env(cls) -> "EvmEscrowClient":
         """Build adapter from environment variables."""

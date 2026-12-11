@@ -39,6 +39,21 @@ echo "[smoke] rpc=$RPC chain_id=$CHAIN_ID"
 echo "[smoke] escrow=$ESC"
 echo "[smoke] task_id=$TASK_ID"
 
+# Step 0: Indexer discovery + fee cap check (testnet only)
+if [[ "$CHAIN_ID" != "31337" ]]; then
+  echo ""
+  echo "[smoke] Step 0: indexer discovery + fee cap"
+  set +e
+  indexer_out="$(python3 scripts/indexer_select.py 2>&1)"
+  indexer_rc=$?
+  set -e
+  echo "$indexer_out"
+  if [[ $indexer_rc -ne 0 ]]; then
+    echo "[smoke][WARN] indexer fee cap check failed (non-blocking for now)"
+  fi
+  echo ""
+fi
+
 set +e
 demo_output="$(AMN_EVM_PRIVATE_KEY="$PK" \
   AMN_ESCROW_ADDRESS="$ESC" \
