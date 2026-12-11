@@ -11,8 +11,8 @@ from .core import AWPError, check_ts, fail, is_root_signed, object_hash, verify_
 from .objects import validate_object
 
 MAX_CHAIN = 8
-PaymentChecker = Callable[[dict, dict], bool]
-"""(receipt_payment, contract_payment) -> True when the payment is confirmed."""
+PaymentChecker = Callable[[dict, dict, str], bool]
+"""(receipt_payment, contract_payment, contract_hash) -> True when the payment is confirmed (spec 8.1)."""
 
 
 class Bundle:
@@ -264,7 +264,7 @@ def verify_receipt(bundle: Bundle, receipt_hash: str, payment_checker: PaymentCh
     rp, cp = r["payment"], c["payment"]
     if (rp["chain_id"], rp["asset"], rp["amount_base_units"]) != (cp["chain_id"], cp["asset"], cp["amount_base_units"]):
         fail("payment_mismatch", "the receipt payment differs from the contract")
-    if not payment_checker(rp, cp):
+    if payment_checker is None or not payment_checker(rp, cp, r["contract_hash"]):
         fail("payment_mismatch", f"payment {rp['tx_ref']} is not confirmed")
 
     buyer, provider, verifier = c["buyer_principal_id"], c["provider_principal_id"], c["verifier_principal_id"]

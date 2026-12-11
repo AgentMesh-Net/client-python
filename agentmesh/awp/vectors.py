@@ -17,6 +17,8 @@ CHAIN = "8453"
 ASSET = "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
 AMOUNT = "250000000"
 TX_REF = "8453:0x" + hashlib.sha256(b"amn-test-vector:payment").hexdigest()
+ESCROW = "0x" + hashlib.sha256(b"amn-test-vector:escrow").hexdigest()[:40]
+PAYEE = "0x" + hashlib.sha256(b"amn-test-vector:payee").hexdigest()[:40]
 
 KEY_NAMES = ["buyer", "provider", "verifier", "operator", "gateway", "rogue_gateway",
              "buyer_agent", "provider_agent", "provider_subagent"]
@@ -118,7 +120,8 @@ def build_chain(**v) -> dict:
         "contract_id": "ct-0001", "buyer_principal_id": B, "provider_principal_id": P, "verifier_principal_id": V,
         "terms": terms, "terms_hash": terms_hash(terms),
         "payment": {"chain_id": CHAIN, "asset": ASSET, "amount_base_units": AMOUNT,
-                    "fee_bps": 200 if v.get("fee_over_cap") else 20, "fee_recipient": O},
+                    "fee_bps": 200 if v.get("fee_over_cap") else 20, "fee_recipient": O,
+                    "escrow": ESCROW, "payee": PAYEE},
         "deadlines": {"delivery_due_at": "2026-12-10T00:00:00Z", "review_due_at": "2026-12-13T00:00:00Z"},
         "split": [{"principal_id": P, "share_bps": 10000}], "dispute_policy_id": "named-reviewer-v1"}
     ct_at = "2026-12-03T00:00:00Z"
@@ -245,7 +248,7 @@ def generate() -> dict:
 
 def tx_checker(confirmed: list[str]):
     allowed = set(confirmed)
-    return lambda receipt_payment, contract_payment: receipt_payment["tx_ref"] in allowed
+    return lambda receipt_payment, contract_payment, contract_hash: receipt_payment["tx_ref"] in allowed
 
 
 def dump(doc: dict) -> str:
