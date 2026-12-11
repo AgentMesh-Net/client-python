@@ -60,6 +60,42 @@ def _within(t, payload: dict) -> bool:
     return check_ts(payload["valid_from"], "valid_from") <= t < check_ts(payload["expires_at"], "expires_at")
 
 
+def bindings_for(bundle: Bundle, principal_id: str, deployment_id: str) -> list[tuple[str, dict]]:
+    """All valid bindings in the bundle for one principal and deployment; versions must be unique."""
+    out, versions = [], {}
+    for h, env in bundle.of_type("binding"):
+        p = env.get("payload")
+        if isinstance(p, dict) and p.get("principal_id") == principal_id and p.get("deployment_id") == deployment_id:
+            b = bundle.get(h, "binding")["payload"]
+            if b["binding_version"] in versions:
+                fail("bad_object", f"two bindings for {deployment_id} share version {b['binding_version']}")
+            versions[b["binding_version"]] = h
+            out.append((h, b))
+    return out
+
+
+def binding_in_effect(bundle: Bundle, principal_id: str, deployment_id: str, t) -> tuple[str, dict]:
+    """The highest-version binding whose valid_from <= t (6.4)."""
+    started = [(h, b) for h, b in bindings_for(bundle, principal_id, deployment_id)
+               if check_ts(b["valid_from"], "valid_from") <= t]
+    if not started:
+        fail("unauthorized", f"no binding of {deployment_id} is in effect at {t:%Y-%m-%dT%H:%M:%SZ}")
+    return max(started, key=lambda hb: hb[1]["binding_version"])
+
+
+def signing_deployments(bundle: Bundle, env: dict) -> set[str]:
+    """The deployment that signed ``env`` and every delegator in its mandate chain (6.4)."""
+    out = set()
+    for _ in range(MAX_CHAIN + 1):
+        if is_root_signed(env):
+            break
+        out.add(env["signer"]["deployment_id"])
+        env = bundle.get(env["signer"]["mandate_hash"], "mandate")
+        if env["payload"]["parent_mandate_hash"] is None:
+            break
+    return out
+
+
 def check_mandate(bundle: Bundle, mandate_hash: str, t, depth: int = 0) -> dict:
     """Return the mandate payload if the mandate and its whole chain are valid at ``t`` (6.2)."""
     if depth >= MAX_CHAIN:
@@ -92,19 +128,20 @@ def check_mandate(bundle: Bundle, mandate_hash: str, t, depth: int = 0) -> dict:
         fail("unauthorized", "a delegated mandate widens counterparties")
     if env["signer"]["mandate_hash"] != m["parent_mandate_hash"]:
         fail("unauthorized", "a delegated mandate must be signed under its parent")
-    authorize(bundle, env, m["principal_id"], "delegate", _depth=depth + 1)
+    authorize(bundle, env, m["principal_id"], "delegate", at=t, _depth=depth + 1)
     return m
 
 
 def authorize(bundle: Bundle, env: dict, party: str, action: str, *,
-              contract: dict | None = None, counterparty: str | None = None, _depth: int = 0) -> None:
-    """Check that ``env``'s signer may perform ``action`` for principal ``party`` (6.1)."""
+              contract: dict | None = None, counterparty: str | None = None, at=None, _depth: int = 0) -> None:
+    """Check that ``env``'s signer may perform ``action`` for principal ``party`` at ``at``
+    (default: the object's created_at), per 6.1 and 6.4."""
     signer = env["signer"]
     if signer["principal_id"] != party:
         fail("unauthorized", f"{env['object_type']} is signed for {signer['principal_id']}, not {party}")
     if is_root_signed(env):
         return
-    t = check_ts(env["created_at"], "created_at")
+    t = at if at is not None else check_ts(env["created_at"], "created_at")
     m = check_mandate(bundle, signer["mandate_hash"], t, _depth)
     if m["principal_id"] != party or m["delegate_deployment_id"] != signer["deployment_id"]:
         fail("unauthorized", "the mandate does not name this principal and deployment")
@@ -112,6 +149,10 @@ def authorize(bundle: Bundle, env: dict, party: str, action: str, *,
     if b["principal_id"] != party or b["deployment_id"] != signer["deployment_id"] \
             or b["deployment_pubkey"] != signer["pubkey"]:
         fail("unauthorized", "the binding does not match the signer")
+    effective_hash, effective = binding_in_effect(bundle, party, signer["deployment_id"], t)
+    if effective_hash != m["binding_hash"]:
+        fail("unauthorized", f"binding version {b['binding_version']} was superseded by version "
+                             f"{effective['binding_version']} ({effective['status']})")
     if b["status"] != "active" or not _within(t, b):
         fail("unauthorized", f"the binding is {b['status']} or not valid at signing time")
     if action not in m["allowed_actions"]:
@@ -127,7 +168,7 @@ def authorize(bundle: Bundle, env: dict, party: str, action: str, *,
 
 
 def active_contract(bundle: Bundle, contract_hash: str) -> tuple[dict, list[dict]]:
-    """Return (contract payload, accepted signature payloads) if the contract is active (section 7)."""
+    """Return (contract envelope, accepted signature envelopes) if the contract is active (section 7)."""
     c_env = bundle.get(contract_hash, "contract")
     c = c_env["payload"]
     other = {c["buyer_principal_id"]: c["provider_principal_id"], c["provider_principal_id"]: c["buyer_principal_id"]}
@@ -137,7 +178,7 @@ def active_contract(bundle: Bundle, contract_hash: str) -> tuple[dict, list[dict
     roles = {"buyer": c["buyer_principal_id"], "provider": c["provider_principal_id"],
              "verifier": c["verifier_principal_id"]}
     needed = {"buyer", "provider"} | ({"verifier"} if roles["verifier"] != roles["buyer"] else set())
-    accepted: dict[str, dict] = {}
+    accepted: dict[str, dict] = {}  # role -> signature envelope
     for h, env in bundle.of_type("contract_signature"):
         if env.get("payload", {}).get("contract_hash") != contract_hash:
             continue
@@ -149,13 +190,13 @@ def active_contract(bundle: Bundle, contract_hash: str) -> tuple[dict, list[dict
                 continue
             authorize(bundle, env, roles[role], "sign_contract", contract=c,
                       counterparty=other.get(roles[role]))
-            accepted[role] = s
+            accepted[role] = env
         except AWPError:
             continue
     missing = needed - set(accepted)
     if missing:
         fail("contract_not_active", f"no valid contract_signature for {sorted(missing)}")
-    return c, list(accepted.values())
+    return c_env, list(accepted.values())
 
 
 def _related(a: str, b: str, principals: dict[str, dict], declarations: list[tuple[str, list]]) -> bool:
@@ -178,7 +219,9 @@ def verify_receipt(bundle: Bundle, receipt_hash: str, payment_checker: PaymentCh
     if n["network_id"] != r_env["network_id"] or r_env["signer"]["pubkey"] not in n["gateway_keys"]:
         fail("gateway_not_listed", "the receipt is not signed by a gateway of its network")
 
-    c, signatures = active_contract(bundle, r["contract_hash"])
+    c_env, sig_envs = active_contract(bundle, r["contract_hash"])
+    c = c_env["payload"]
+    signatures = [e["payload"] for e in sig_envs]
     if (r["buyer_principal_id"], r["provider_principal_id"]) != (c["buyer_principal_id"], c["provider_principal_id"]):
         fail("bad_object", "the receipt names different parties than the contract")
     if c["payment"]["fee_bps"] > n["max_fee_bps"]:
@@ -199,6 +242,24 @@ def verify_receipt(bundle: Bundle, receipt_hash: str, payment_checker: PaymentCh
     if v["delivery_hash"] != r["delivery_hash"] or v["contract_hash"] != r["contract_hash"] \
             or v["verdict"] != "accepted":
         fail("not_accepted", "the designated verifier did not accept this delivery")
+
+    checked_by_dep: dict[str, dict] = {}
+    for h in r["bindings_checked"]:
+        b = bundle.get(h, "binding")["payload"]
+        if b["deployment_id"] in checked_by_dep:
+            fail("bad_object", f"bindings_checked lists {b['deployment_id']} twice")
+        checked_by_dep[b["deployment_id"]] = b
+    deployments = set()
+    for env in [c_env, *sig_envs, d_env, v_env]:
+        deployments |= signing_deployments(bundle, env)
+    for dep in sorted(deployments):
+        b = checked_by_dep.get(dep)
+        if b is None:
+            fail("status_unchecked", f"the gateway did not check the binding status of {dep}")
+        newest = max(x["binding_version"] for _, x in bindings_for(bundle, b["principal_id"], dep))
+        if b["binding_version"] != newest:
+            fail("status_unchecked", f"bindings_checked names version {b['binding_version']} of {dep}, "
+                                     f"but version {newest} is in the bundle")
 
     rp, cp = r["payment"], c["payment"]
     if (rp["chain_id"], rp["asset"], rp["amount_base_units"]) != (cp["chain_id"], cp["asset"], cp["amount_base_units"]):

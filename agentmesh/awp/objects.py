@@ -224,7 +224,7 @@ def v_verification(env: dict) -> None:
 def v_receipt(env: dict) -> None:
     p = check_fields(env["payload"], {"network_hash", "contract_hash", "delivery_hash", "verification_hash",
                                       "buyer_principal_id", "provider_principal_id", "payment",
-                                      "issued_at"}, "receipt")
+                                      "bindings_checked", "issued_at"}, "receipt")
     for k in ("network_hash", "contract_hash", "delivery_hash", "verification_hash"):
         check_hash(p[k], k)
     check_principal(p["buyer_principal_id"], "buyer_principal_id")
@@ -234,6 +234,11 @@ def v_receipt(env: dict) -> None:
     check_asset(pay["asset"], "payment.asset")
     check_amount(pay["amount_base_units"], "payment.amount_base_units")
     check_str(pay["tx_ref"], "payment.tx_ref", 1, 200)
+    checked = p["bindings_checked"]
+    if not isinstance(checked, list) or len(checked) > 64 or len(set(map(str, checked))) != len(checked):
+        fail("bad_object", "bindings_checked must list at most 64 distinct binding hashes")
+    for i, h in enumerate(checked):
+        check_hash(h, f"bindings_checked[{i}]")
     check_ts(p["issued_at"], "issued_at")
     if not is_root_signed(env):
         fail("bad_object", "a receipt is signed by a gateway key, not a deployment")

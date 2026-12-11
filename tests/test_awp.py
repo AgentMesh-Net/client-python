@@ -212,3 +212,31 @@ def test_ledger_never_overspends_under_concurrency():
     for t in threads:
         t.join()
     assert len(ok) == 100 and led.available == 0
+
+
+# ── revocation (spec 6.4) ─────────────────────────────────────────────────────
+
+def test_two_bindings_with_the_same_version_are_rejected():
+    k = keys()
+    chain = build_chain()
+    objs = dict(chain["objects"])
+    dup = copy.deepcopy(objs["binding_provider_subagent"]["payload"])
+    dup["expires_at"] = "2028-01-01T00:00:00Z"
+    conflicting = sign_envelope(key=k["provider"], object_type="binding", object_id="bind-dup",
+                                network_id="net:alpha", created_at="2026-12-01T00:00:00Z", payload=dup)
+    bundle = Bundle([env for _, env in chain["objects"]] + [conflicting])
+    with pytest.raises(AWPError) as e:
+        verify_receipt(bundle, chain["receipt_hash"], tx_checker([TX_REF]))
+    assert e.value.code == "bad_object"
+
+
+def test_bindings_checked_must_be_distinct():
+    chain = build_chain()
+    receipt = dict(chain["objects"])["receipt"]
+    payload = copy.deepcopy(receipt["payload"])
+    payload["bindings_checked"].append(payload["bindings_checked"][0])
+    env = sign_envelope(key=keys()["gateway"], object_type="receipt", object_id="r", network_id="net:alpha",
+                        created_at=receipt["created_at"], payload=payload)
+    with pytest.raises(AWPError) as e:
+        Bundle([env]).get(object_hash(env), "receipt")
+    assert e.value.code == "bad_object"

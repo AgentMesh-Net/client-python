@@ -65,11 +65,16 @@ def build_chain(**v) -> dict:
         "network_id": NET, "operator_principal_id": O, "gateway_keys": [K["gateway"].pubkey_b64],
         "settlement_assets": [{"chain_id": CHAIN, "asset": ASSET, "symbol": "USDC"}], "max_fee_bps": 100}))
 
-    def binding(principal_key, dep_key, oid, status="active"):
-        return root(K[principal_key], "binding", oid, t0, {
+    newest_binding: dict[str, str] = {}  # deployment key name -> hash of its newest binding
+
+    def binding(principal_key, dep_key, oid, status="active", version=1, valid_from=t0):
+        env = root(K[principal_key], "binding", oid, valid_from, {
             "principal_id": K[principal_key].principal_id, "deployment_id": K[dep_key].deployment_id,
-            "deployment_pubkey": K[dep_key].pubkey_b64, "binding_version": 1, "status": status,
-            "valid_from": t0, "expires_at": "2027-12-01T00:00:00Z"})
+            "deployment_pubkey": K[dep_key].pubkey_b64, "binding_version": version, "status": status,
+            "valid_from": valid_from, "expires_at": "2027-12-01T00:00:00Z"})
+        h = put(f"binding_{dep_key}" + (f"_v{version}" if version > 1 else ""), env)
+        newest_binding[dep_key] = h
+        return h
 
     def mandate(principal_key, dep_key, binding_h, actions, per_action, max_depth, parent=None,
                 expires="2027-06-01T00:00:00Z"):
@@ -79,21 +84,31 @@ def build_chain(**v) -> dict:
                            "budget_total": "2000000000"},
                 "counterparties": None, "valid_from": t0, "expires_at": expires, "max_depth": max_depth}
 
-    bb_h = put("binding_buyer_agent", binding("buyer", "buyer_agent", "bind-buyer-agent"))
+    bb_h = binding("buyer", "buyer_agent", "bind-buyer-agent")
     bm_h = put("mandate_buyer_agent", root(K["buyer"], "mandate", "mandate-buyer-agent", t0, mandate(
         "buyer", "buyer_agent", bb_h, ["quote", "sign_contract"],
         "100000000" if v.get("low_budget") else "500000000", 0,
         expires="2026-12-02T00:00:00Z" if v.get("mandate_expired") else "2027-06-01T00:00:00Z")))
-    pb_h = put("binding_provider_agent", binding("provider", "provider_agent", "bind-provider-agent"))
+    pb_h = binding("provider", "provider_agent", "bind-provider-agent")
     pm_h = put("mandate_provider_agent", root(K["provider"], "mandate", "mandate-provider-agent", t0, mandate(
         "provider", "provider_agent", pb_h, ["quote", "sign_contract", "deliver", "delegate"], "500000000", 1)))
-    sb_h = put("binding_provider_subagent", binding("provider", "provider_subagent", "bind-provider-subagent",
-                                                    "revoked" if v.get("binding_revoked") else "active"))
+    sb_h = binding("provider", "provider_subagent", "bind-provider-subagent",
+                   "revoked" if v.get("binding_revoked") else "active")
     sub_actions = ["deliver", "verify"] if v.get("child_wider") else ["deliver"]
     sm_h = put("mandate_provider_subagent", dep(K["provider_agent"], P, pm_h, "mandate", "mandate-provider-subagent",
                                                 "2026-12-02T00:00:00Z",
                                                 mandate("provider", "provider_subagent", sb_h, sub_actions,
                                                         "500000000", 0, parent=pm_h)))
+
+    # Later binding versions (section 6.4): revocations, renewals.
+    stale_checked = None
+    if v.get("revoke_subagent_at"):
+        stale_checked = newest_binding["provider_subagent"]
+        binding("provider", "provider_subagent", "bind-provider-subagent-v2", "revoked", 2, v["revoke_subagent_at"])
+    if v.get("renew_subagent_at"):
+        binding("provider", "provider_subagent", "bind-provider-subagent-v2", "active", 2, v["renew_subagent_at"])
+    if v.get("revoke_parent_at"):
+        binding("provider", "provider_agent", "bind-provider-agent-v2", "revoked", 2, v["revoke_parent_at"])
 
     terms = {"title": "Fix failing CI tests in example/repo",
              "scope": "Make the test suite on branch main pass without disabling tests.",
@@ -136,13 +151,17 @@ def build_chain(**v) -> dict:
         "declared_relationships": [], "checked_at": checked}))
 
     issued = "2026-12-08T12:00:00Z" if v.get("issued_early") else "2026-12-12T12:00:00Z"
+    checked_deps = ["buyer_agent", "provider_agent"] + ([] if v.get("omit_status") else ["provider_subagent"])
+    bindings_checked = [newest_binding[d] for d in checked_deps]
+    if v.get("stale_status"):
+        bindings_checked[-1] = stale_checked
     gkey = K["rogue_gateway"] if v.get("rogue_gateway") else K["gateway"]
     receipt = root(gkey, "receipt", "rcpt-0001", issued, {
         "network_hash": net_h, "contract_hash": c_h, "delivery_hash": d_h, "verification_hash": v_h,
         "buyer_principal_id": B, "provider_principal_id": P,
         "payment": {"chain_id": CHAIN, "asset": ASSET,
                     "amount_base_units": "240000000" if v.get("paid_less") else AMOUNT, "tx_ref": TX_REF},
-        "issued_at": issued})
+        "bindings_checked": bindings_checked, "issued_at": issued})
     if v.get("v01_domain"):  # signed over the bare canonical body, as v0.1 does
         body = {k: x for k, x in receipt.items() if k != "signature"}
         receipt["signature"] = b64(gkey.sign(canonicalize(body)))
@@ -171,6 +190,18 @@ CASES = [
      "Sub-agent mandate allows an action its parent does not."),
     ("subagent_binding_revoked", {"binding_revoked": True}, [TX_REF], "unauthorized",
      "Delivery signed by a deployment whose binding is revoked."),
+    ("subagent_revoked_before_delivery", {"revoke_subagent_at": "2026-12-05T00:00:00Z"}, [TX_REF], "unauthorized",
+     "A newer binding revokes the sub-agent before it signs the delivery."),
+    ("subagent_revoked_after_delivery", {"revoke_subagent_at": "2026-12-09T00:00:00Z"}, [TX_REF], "valid",
+     "The revocation takes effect after the delivery, so the delivery stays valid."),
+    ("subagent_renewed_old_mandate", {"renew_subagent_at": "2026-12-05T00:00:00Z"}, [TX_REF], "unauthorized",
+     "A renewed binding withdraws mandates issued under the older version."),
+    ("parent_revoked_cascades", {"revoke_parent_at": "2026-12-05T00:00:00Z"}, [TX_REF], "unauthorized",
+     "Revoking the delegating agent withdraws the sub-agent's delegated mandate."),
+    ("status_not_checked", {"omit_status": True}, [TX_REF], "status_unchecked",
+     "The receipt does not name a checked binding for the sub-agent."),
+    ("status_checked_stale", {"revoke_subagent_at": "2026-12-09T00:00:00Z", "stale_status": True}, [TX_REF],
+     "status_unchecked", "The receipt names an older binding than the newest one in the bundle."),
     ("late_delivery", {"late": True}, [TX_REF], "late_delivery", "Delivery submitted after delivery_due_at."),
     ("verification_by_wrong_party", {"wrong_verifier": True}, [TX_REF], "unauthorized",
      "Verification signed by the buyer, who is not the designated verifier."),
