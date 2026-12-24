@@ -20,7 +20,15 @@ ESCROW_ABI = [
      "inputs": [{"name": "agreementHash", "type": "bytes32"}]},
     {"type": "function", "name": "refund", "stateMutability": "nonpayable", "outputs": [],
      "inputs": [{"name": "agreementHash", "type": "bytes32"}]},
+    {"type": "function", "name": "escrows", "stateMutability": "view",
+     "inputs": [{"name": "agreementHash", "type": "bytes32"}],
+     "outputs": [{"name": "buyer", "type": "address"}, {"name": "payee", "type": "address"},
+                 {"name": "releaser", "type": "address"}, {"name": "token", "type": "address"},
+                 {"name": "feeRecipient", "type": "address"}, {"name": "amount", "type": "uint256"},
+                 {"name": "feeBps", "type": "uint16"}, {"name": "refundAfter", "type": "uint64"},
+                 {"name": "status", "type": "uint8"}]},
 ]
+ESCROW_STATUS = ("none", "funded", "released", "refunded")
 ERC20_ABI = [
     {"type": "function", "name": "approve", "stateMutability": "nonpayable", "outputs": [{"type": "bool"}],
      "inputs": [{"name": "spender", "type": "address"}, {"name": "amount", "type": "uint256"}]},
@@ -73,6 +81,15 @@ class WorkEscrow:
         """Release to the payee; returns the AWP ``tx_ref`` (``<chain_id>:0x<hash>``)."""
         h = self._send(account, self.contract.functions.release(agreement_hash(contract_hash)))
         return f"{self.w3.eth.chain_id}:{h}"
+
+    def refund(self, account, contract_hash: str) -> str:
+        """Return the funds to the buyer after ``refundAfter`` (anyone may call); returns its ``tx_ref``."""
+        h = self._send(account, self.contract.functions.refund(agreement_hash(contract_hash)))
+        return f"{self.w3.eth.chain_id}:{h}"
+
+    def status(self, contract_hash: str) -> str:
+        """"none", "funded", "released" or "refunded"."""
+        return ESCROW_STATUS[self.contract.functions.escrows(agreement_hash(contract_hash)).call()[8]]
 
 
 def onchain_payment_checker(web3_by_chain: dict[str, Web3], min_confirmations: int = 1):

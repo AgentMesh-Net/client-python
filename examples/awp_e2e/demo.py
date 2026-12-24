@@ -6,11 +6,17 @@ sub-agent delivers, the reviewer accepts, the buyer releases, and the gateway
 issues a work receipt only after checking the release on chain. The receipt is
 then verified again, independently, straight against the chain.
 
+A second deal falls through: its escrow is refunded on chain and the gateway
+releases the buyer agent's budget only after checking that refund. Finally the
+gateway's audit log, every admission, refusal, budget move and receipt, is
+fetched and verified against the gateway's signed head.
+
 Run through run.sh, which starts a local chain, Postgres and the indexer.
 """
 
 from __future__ import annotations
 
+import copy
 import os
 import sys
 from datetime import datetime, timedelta, timezone
@@ -18,7 +24,7 @@ from datetime import datetime, timedelta, timezone
 from eth_account import Account
 from web3 import Web3
 
-from agentmesh.awp import AWPError, Bundle, object_hash, verify_receipt
+from agentmesh.awp import AWPError, Bundle, object_hash, verify_audit_log, verify_receipt
 from agentmesh.awp.evm import ERC20_ABI, WorkEscrow, onchain_payment_checker
 from agentmesh.awp.gateway import GatewayClient
 from agentmesh.awp.party import (
@@ -181,4 +187,44 @@ bad = gw.verify(r_hash, tampered)
 assert not bad["valid"] and bad["code"] == "missing_object", bad
 print(f"    a bundle with the verification removed fails ({bad['code']})")
 
-print("\nPASS: contract → escrow → delivery → acceptance → release → receipt, verified on chain")
+# ── 10. a deal that falls through ─────────────────────────────────────────────
+step("The follow-up deal falls through: refund on chain, then release the budget")
+chain_now = w3.eth.get_block("latest")["timestamp"]
+escrow.fund(buyer_wallet, contract2, fee_recipient=fee_wallet.address, refund_after=chain_now + 60)
+print(f"    Acme funds the follow-up escrow (refundable after 60 s); escrow status: {escrow.status(c2)}")
+expect_refusal("release_refused", lambda: gw.release_budget(c2), "a budget release while the deal is still open")
+w3.provider.make_request("evm_increaseTime", [120])  # local chain only: let refundAfter pass
+w3.provider.make_request("evm_mine", [])
+refund_ref = escrow.refund(payee_wallet, c2)  # after refundAfter anyone may trigger the refund
+print(f"    refunded on chain by a third party: {refund_ref[:26]}…  escrow status: {escrow.status(c2)}")
+expect_refusal("payment_mismatch", lambda: gw.release_budget(c2, tx_ref), "a release citing another contract's tx")
+rel = gw.release_budget(c2, refund_ref)
+freed = sum(int(r["amount_base_units"]) for r in rel["released"]) / USD
+print(f"    gateway checked the refund on chain and released {freed:,.2f} mUSD ({rel['reason']})")
+gw.submit(new_contract("ct-one-more-try", 250))
+print("    the 250 mUSD contract refused earlier now fits Acme's budget again")
+
+# ── 11. audit ─────────────────────────────────────────────────────────────────
+step("The gateway's audit log, verified against its signed head")
+head, events = gw.audit_log()
+summary = verify_audit_log(events, head, net["envelope"])
+print(f"    {summary['events']} hash-chained events; head {head['event_hash'][:23]}… signed by a listed gateway key")
+for kind, n in sorted(summary["by_event"].items()):
+    print(f"      {kind:<17} {n}")
+for e in events:
+    if e["event"] == "object_refused":
+        who = e["evidence"]["signer"].get("deployment_id") or e["evidence"]["signer"]["principal_id"]
+        print(f"    refused {e['object_type']} ({e['code']}), signed by {who[:20]}…; evidence kept")
+    elif e["event"] == "receipt_refused":
+        print(f"    refused receipt ({e['code']}): {e['detail'][:70]}…")
+    elif e["event"] == "budget_released":
+        print(f"    released {int(e['amount_base_units']) / USD:,.2f} mUSD: {e['detail'][:60]}…")
+trail = [e["event"] for e in gw.audit_events(contract_hash=c_hash)]
+assert trail[0] == "object_admitted" and trail[-2:] == ["receipt_issued", "budget_committed"], trail
+print(f"    the first contract's trail: {len(trail)} events, from admission to receipt and budget commit")
+edited = copy.deepcopy(events)
+next(e for e in edited if e["event"] == "object_refused")["detail"] = "nothing happened"
+expect_refusal("audit_mismatch", lambda: verify_audit_log(edited, head, net["envelope"]), "an edited audit log")
+
+print("\nPASS: contract → escrow → delivery → acceptance → release → receipt, verified on chain;"
+      "\n      refund → budget release; audit log verified against the gateway's signed head")

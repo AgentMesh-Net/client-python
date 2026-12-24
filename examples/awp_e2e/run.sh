@@ -59,12 +59,14 @@ echo "   escrow $ESCROW"
 echo "== indexer gateway on :$HTTP_PORT"
 (cd "$ROOT/indexer-go" && go build -o "$WORK/indexer" ./cmd/indexer)
 TOKEN_LC="$(echo "$TOKEN" | tr 'A-F' 'a-f')"
+# The operator and gateway keys live in files only the gateway's user can read.
+(umask 077; openssl rand -hex 32 >"$WORK/operator.seed"; openssl rand -hex 32 >"$WORK/gateway.seed")
 AMN_DB_DSN="postgres://postgres:postgres@127.0.0.1:$PG_PORT/indexer?sslmode=disable" \
 AMN_HTTP_ADDR="127.0.0.1:$HTTP_PORT" \
 SUPPORTED_CHAINS_JSON='[]' \
 AMN_AWP_NETWORK_ID="net:local-demo" \
-AMN_AWP_OPERATOR_SEED="$(openssl rand -hex 32)" \
-AMN_AWP_GATEWAY_SEED="$(openssl rand -hex 32)" \
+AMN_AWP_OPERATOR_SEED_FILE="$WORK/operator.seed" \
+AMN_AWP_GATEWAY_SEED_FILE="$WORK/gateway.seed" \
 AMN_AWP_MAX_FEE_BPS=100 \
 AMN_AWP_ASSETS_JSON="[{\"chain_id\":\"31337\",\"asset\":\"$TOKEN_LC\",\"symbol\":\"mUSD\"}]" \
 AMN_AWP_RPC_URLS="{\"31337\":\"$RPC\"}" \

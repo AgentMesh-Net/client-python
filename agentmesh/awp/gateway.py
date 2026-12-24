@@ -58,3 +58,36 @@ class GatewayClient:
     def verify(self, receipt_hash: str, bundle: dict) -> dict:
         """{"valid": true, "receipt": …} or {"valid": false, "code", "message"}."""
         return self._call("POST", "/v2/receipts/verify", json={"receipt_hash": receipt_hash, "bundle": bundle})
+
+    def release_budget(self, contract_hash: str, tx_ref: str | None = None) -> dict:
+        """Release the contract's budget reservations (spec 6.3).
+
+        With ``tx_ref`` (the escrow's refund transaction) the gateway checks the refund
+        on chain; without it, the contract must have lapsed. Returns
+        {"contract_hash", "reason", "released": [{"mandate_hash", "amount_base_units"}]}.
+        """
+        body = {"contract_hash": contract_hash}
+        if tx_ref:
+            body["tx_ref"] = tx_ref
+        return self._call("POST", "/v2/budget/releases", json=body)
+
+    # ── audit log (spec 9.2) ──────────────────────────────────────────────────
+
+    def audit_head(self) -> dict:
+        """The gateway's signed audit head."""
+        return self._call("GET", "/v2/audit/head")
+
+    def audit_events(self, after: int = 0, limit: int = 500, **filters) -> list[dict]:
+        """Events with seq > after, oldest first. Filters: event, contract_hash, principal_id."""
+        return self._call("GET", "/v2/audit/events", params={"after": after, "limit": limit, **filters})["items"]
+
+    def audit_log(self) -> tuple[dict, list[dict]]:
+        """The signed head and every event it covers, ready for ``verify_audit_log``."""
+        head = self.audit_head()
+        events: list[dict] = []
+        while len(events) < head["seq"]:
+            page = self.audit_events(after=len(events), limit=min(500, head["seq"] - len(events)))
+            if not page:
+                raise AWPError("audit_mismatch", f"gateway returned no events after seq {len(events)}")
+            events.extend(page)
+        return head, events[:head["seq"]]

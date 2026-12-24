@@ -221,6 +221,93 @@ CASES = [
 ]
 
 
+def audit_vectors(valid: dict, K: dict) -> dict:
+    """A gateway audit log (spec 9.2) for the valid chain, its signed head, and negative cases."""
+    import copy
+
+    from .audit import new_event, seal, sign_head
+
+    objs = dict(valid["objects"])
+    h = {name: object_hash(env) for name, env in valid["objects"]}
+    B, O, G = K["buyer"].principal_id, K["operator"].principal_id, K["gateway"].principal_id
+    bm = objs["contract"]["signer"]["mandate_hash"]
+    refused = dict(build_chain(low_budget=True)["objects"])["contract"]  # above amount_per_action
+    ev = lambda at, kind, **f: new_event(NET, at, kind, **f)  # noqa: E731
+    events = seal([
+        ev("2026-12-01T00:00:00Z", "object_admitted", object_hash=h["network"], object_type="network", principal_id=O),
+        ev("2026-12-03T00:00:00Z", "object_admitted", object_hash=h["contract"], object_type="contract",
+           contract_hash=h["contract"], principal_id=B, deployment_id=K["buyer_agent"].deployment_id),
+        ev("2026-12-03T00:00:00Z", "budget_reserved", contract_hash=h["contract"], principal_id=B,
+           deployment_id=K["buyer_agent"].deployment_id, mandate_hash=bm, amount_base_units=AMOUNT),
+        ev("2026-12-03T00:05:00Z", "object_refused", object_hash=object_hash(refused), object_type="contract",
+           contract_hash=object_hash(refused), principal_id=refused["signer"]["principal_id"],
+           deployment_id=refused["signer"]["deployment_id"], code="unauthorized",
+           detail="contract amount is above the mandate's amount_per_action"),
+        ev("2026-12-12T11:59:00Z", "receipt_refused", contract_hash=h["contract"], code="payment_mismatch",
+           detail="the payment checker does not confirm tx_ref"),
+        ev("2026-12-12T12:00:00Z", "receipt_issued", object_hash=h["receipt"], object_type="receipt",
+           contract_hash=h["contract"], principal_id=G),
+        ev("2026-12-12T12:00:00Z", "budget_committed", contract_hash=h["contract"], principal_id=B,
+           deployment_id=K["buyer_agent"].deployment_id, mandate_hash=bm, amount_base_units=AMOUNT),
+    ])
+    events[3]["evidence"] = refused
+    head = sign_head(K["gateway"], NET, len(events), events[-1]["event_hash"], "2026-12-12T12:00:05Z")
+
+    def case(name, desc, expect, mutate=None):
+        evs, hd = copy.deepcopy(events), copy.deepcopy(head)
+        if mutate:
+            evs, hd = mutate(evs, hd)
+        return {"name": name, "description": desc, "expect": expect, "events": evs, "head": hd}
+
+    def edit_detail(evs, hd):
+        evs[3]["detail"] = "accepted"
+        return evs, hd
+
+    def drop(evs, hd):
+        del evs[2]
+        return evs, hd
+
+    def swap(evs, hd):
+        evs[1], evs[2] = evs[2], evs[1]
+        return evs, hd
+
+    def rogue(evs, hd):
+        return evs, sign_head(K["rogue_gateway"], NET, hd["seq"], hd["event_hash"], hd["signed_at"])
+
+    def evidence(evs, hd):
+        evs[3]["evidence"] = objs["contract"]
+        return evs, hd
+
+    def rewritten(evs, hd):  # the gateway edits a refusal and re-chains; an old head exposes it
+        evs[3]["detail"] = "accepted"
+        resealed = seal([{k: v for k, v in e.items() if k not in ("event_hash", "evidence")} for e in evs])
+        resealed[3]["evidence"] = evs[3]["evidence"]
+        return resealed, hd
+
+    def extra(evs, hd):
+        return seal([{k: v for k, v in e.items() if k not in ("event_hash", "evidence")} for e in evs]
+                    + [new_event(NET, "2026-12-12T12:01:00Z", "budget_released", contract_hash=h["contract"],
+                                 mandate_hash=bm, amount_base_units=AMOUNT, detail="lapsed")]), hd
+
+    return {
+        "head_domain": "AMN/2.0-draft/audit-head\n",
+        "network_object": "network",
+        "events": events,
+        "head": head,
+        "cases": [
+            case("valid", "The complete log, matching its signed head.", "valid"),
+            case("edited_event", "A refusal's detail edited after the fact.", "audit_mismatch", edit_detail),
+            case("dropped_event", "The budget reservation removed from the log.", "audit_mismatch", drop),
+            case("reordered_events", "Two events swapped.", "audit_mismatch", swap),
+            case("rogue_head", "Head signed by a key the network does not list.", "audit_mismatch", rogue),
+            case("swapped_evidence", "The refused envelope replaced by another one.", "audit_mismatch", evidence),
+            case("rewritten_history", "A refusal edited and the log re-chained; a previously signed head exposes it.",
+                 "audit_mismatch", rewritten),
+            case("beyond_head", "One more event than the head covers.", "audit_mismatch", extra),
+        ],
+    }
+
+
 def generate() -> dict:
     """The full test-vector document, byte-stable across runs and machines."""
     K = keys()
@@ -243,6 +330,7 @@ def generate() -> dict:
             "confirmed_tx_refs": confirmed,
             "bundle": {"bundle_version": "2.0-draft", "objects": [env for _, env in chain["objects"]]},
         })
+    doc["audit"] = audit_vectors(valid, K)
     return doc
 
 
