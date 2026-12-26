@@ -240,3 +240,69 @@ def test_bindings_checked_must_be_distinct():
     with pytest.raises(AWPError) as e:
         Bundle([env]).get(object_hash(env), "receipt")
     assert e.value.code == "bad_object"
+
+
+# ── audit log (spec 9.2) ──────────────────────────────────────────────────────
+
+def _audit_doc():
+    doc = json.loads(VECTORS.read_text(encoding="utf-8"))
+    net = next(o["envelope"] for o in doc["objects"] if o["name"] == doc["audit"]["network_object"])
+    return doc["audit"], net
+
+
+@pytest.mark.skipif(not VECTORS.exists(), reason="spec repo not checked out next to client-python")
+@pytest.mark.parametrize("case", json.loads(VECTORS.read_text(encoding="utf-8"))["audit"]["cases"]
+                         if VECTORS.exists() else [], ids=lambda c: c["name"])
+def test_audit_vector_case(case):
+    from agentmesh.awp import verify_audit_log
+    _, net = _audit_doc()
+    if case["expect"] == "valid":
+        summary = verify_audit_log(case["events"], case["head"], net)
+        assert summary["events"] == case["head"]["seq"]
+    else:
+        with pytest.raises(AWPError) as e:
+            verify_audit_log(case["events"], case["head"], net)
+        assert e.value.code == case["expect"]
+
+
+@pytest.mark.skipif(not VECTORS.exists(), reason="spec repo not checked out next to client-python")
+def test_audit_vector_hashes_and_head():
+    from agentmesh.awp.audit import AUDIT_HEAD_DOMAIN, ZERO_HASH, event_hash
+    audit, _ = _audit_doc()
+    assert audit["head_domain"].encode() == AUDIT_HEAD_DOMAIN
+    prev = ZERO_HASH
+    for ev in audit["events"]:
+        assert ev["prev_hash"] == prev and event_hash(ev) == ev["event_hash"]
+        prev = ev["event_hash"]
+    assert audit["head"]["event_hash"] == prev
+
+
+def test_audit_log_roundtrip_and_tampering():
+    from agentmesh.awp.audit import new_event, seal, sign_head, verify_audit_log
+    from agentmesh.awp.party import Principal, ts
+    op = Principal.generate("organization", "Operator", network_id="net:audit-test")
+    gw_key, other = Key.generate(), Key.generate()
+    net = op.sign("network", {"network_id": "net:audit-test", "operator_principal_id": op.principal_id,
+                              "gateway_keys": [gw_key.pubkey_b64], "settlement_assets": [], "max_fee_bps": 100})
+    empty = sign_head(gw_key, "net:audit-test", 0, "sha256:" + "0" * 64, ts())
+    assert verify_audit_log([], empty, net)["events"] == 0
+
+    events = seal([new_event("net:audit-test", ts(), "object_admitted", object_hash=object_hash(net),
+                             object_type="network", principal_id=op.principal_id),
+                   new_event("net:audit-test", ts(), "budget_released", contract_hash="sha256:" + "ab" * 32,
+                             mandate_hash="sha256:" + "cd" * 32, amount_base_units="5", detail="lapsed")])
+    head = sign_head(gw_key, "net:audit-test", 2, events[-1]["event_hash"], ts())
+    assert verify_audit_log(events, head, net)["by_event"] == {"object_admitted": 1, "budget_released": 1}
+
+    bad_cases = [
+        (events, dict(head, seq=1)),                                              # signature covers seq
+        (events, sign_head(other, "net:audit-test", 2, head["event_hash"], ts())),  # unlisted key
+        ([dict(events[0], network_id="net:elsewhere"), events[1]], head),
+        ([events[0], dict(events[1], amount_base_units=5)], head),                 # amounts are strings
+        ([events[0], dict(events[1], event="budget_vanished")], head),
+        ([events[0], dict(events[1], detail="x" * 1001)], head),
+    ]
+    for evs, hd in bad_cases:
+        with pytest.raises(AWPError) as e:
+            verify_audit_log(evs, hd, net)
+        assert e.value.code == "audit_mismatch"

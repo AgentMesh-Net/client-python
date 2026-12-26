@@ -153,13 +153,16 @@ def v_contract(env: dict) -> None:
         fail("bad_object", "terms must be a non-empty object")
     if check_hash(p["terms_hash"], "terms_hash") != terms_hash(p["terms"]):
         fail("bad_object", "terms_hash does not match terms")
-    pay = check_fields(p["payment"], {"chain_id", "asset", "amount_base_units", "fee_bps", "fee_recipient"}, "payment")
+    pay = check_fields(p["payment"], {"chain_id", "asset", "amount_base_units", "fee_bps", "fee_recipient",
+                                      "escrow", "payee"}, "payment")
     check_chain(pay["chain_id"], "payment.chain_id")
     check_asset(pay["asset"], "payment.asset")
     if check_amount(pay["amount_base_units"], "payment.amount_base_units") == 0:
         fail("bad_object", "payment.amount_base_units must be positive")
     check_int(pay["fee_bps"], "payment.fee_bps", 0, MAX_FEE_BPS)
     check_principal(pay["fee_recipient"], "payment.fee_recipient")
+    check_asset(pay["escrow"], "payment.escrow")
+    check_asset(pay["payee"], "payment.payee")
     d = check_fields(p["deadlines"], {"delivery_due_at", "review_due_at"}, "deadlines")
     if check_ts(d["delivery_due_at"], "delivery_due_at") >= check_ts(d["review_due_at"], "review_due_at"):
         fail("bad_object", "delivery_due_at must be before review_due_at")
@@ -233,7 +236,11 @@ def v_receipt(env: dict) -> None:
     check_chain(pay["chain_id"], "payment.chain_id")
     check_asset(pay["asset"], "payment.asset")
     check_amount(pay["amount_base_units"], "payment.amount_base_units")
-    check_str(pay["tx_ref"], "payment.tx_ref", 1, 200)
+    tx_ref = check_str(pay["tx_ref"], "payment.tx_ref", 1, 200)
+    chain, _, tx = tx_ref.partition(":")
+    if chain != pay["chain_id"] or len(tx) != 66 or not tx.startswith("0x") or \
+            any(ch not in "0123456789abcdef" for ch in tx[2:]):
+        fail("bad_object", "payment.tx_ref must be <chain_id>:0x<64 lowercase hex>")
     checked = p["bindings_checked"]
     if not isinstance(checked, list) or len(checked) > 64 or len(set(map(str, checked))) != len(checked):
         fail("bad_object", "bindings_checked must list at most 64 distinct binding hashes")

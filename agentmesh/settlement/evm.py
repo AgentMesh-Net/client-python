@@ -17,6 +17,7 @@ Environment variables (all overridable via constructor args):
 from __future__ import annotations
 
 import json
+import logging
 import os
 from pathlib import Path
 from typing import Any
@@ -27,6 +28,8 @@ from hexbytes import HexBytes
 from web3 import Web3
 from web3._utils.events import EventLogErrorFlags
 from web3.exceptions import TimeExhausted
+
+logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # ABI loading
